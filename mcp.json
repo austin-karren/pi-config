@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "stripe": {
+      "url": "https://mcp.stripe.com"
+    },
+    "linear": {
+      "url": "https://mcp.linear.app/mcp"
+    },
+    "slack": {
+      "url": "https://mcp.slack.com/mcp"
+    }
+  }
+}

@@ -1,0 +1,12 @@
+# never: credentials, per-machine state, caches
+auth.json
+mcp-auth.json
+models-store.json
+trust.json
+router-facts.json
+*.bak-*
+sessions/
+git/
+npm/
+tmp/
+state/

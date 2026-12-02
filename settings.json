@@ -1,0 +1,10 @@
+{
+  "theme": "dark",
+  "packages": [
+    "https://github.com/earendil-works/pi-claude-code",
+    "git:github.com/microsoft/TokenEconomizer"
+  ],
+  "defaultProvider": "router",
+  "defaultModel": "auto",
+  "defaultThinkingLevel": "low"
+}
