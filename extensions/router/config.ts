@@ -13,6 +13,8 @@ export const CONFIG_PATH = process.env.PI_ROUTER_CONFIG ?? join(getAgentDir(), "
 export interface RouterConfig {
 	exclude: string[];
 	preferences: string[];
+	/** Extra names for `router/<provider>` models, such as an old name a lane still selects. */
+	aliases: Record<string, string>;
 }
 
 /**
@@ -22,10 +24,16 @@ export interface RouterConfig {
 const SEED: RouterConfig = {
 	exclude: [],
 	preferences: [],
+	aliases: {},
 };
 
 function strings(value: unknown): string[] {
 	return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+function aliases(value: unknown): Record<string, string> {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+	return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
 }
 
 export function readConfig(): RouterConfig {
@@ -38,7 +46,7 @@ export function readConfig(): RouterConfig {
 	}
 	try {
 		const parsed = JSON.parse(text) as Partial<RouterConfig>;
-		return { exclude: strings(parsed.exclude), preferences: strings(parsed.preferences) };
+		return { exclude: strings(parsed.exclude), preferences: strings(parsed.preferences), aliases: aliases(parsed.aliases) };
 	} catch {
 		// A hand edit that broke the JSON must not stop routing.
 		return structuredClone(SEED);

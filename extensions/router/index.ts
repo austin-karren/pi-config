@@ -28,6 +28,8 @@ import {
 	closeStore,
 	notesSince,
 	recordAttempts,
+	getMeta,
+	setMeta,
 	usageSince,
 } from "./store";
 
@@ -388,25 +390,39 @@ export default function (pi: ExtensionAPI) {
 		profiles.set(profile.id, profile);
 	}
 
-	function syncProfiles(ctx: ExtensionContext) {
-		const config = readConfig();
-		const providers = [
-			...new Set(
-				ctx.modelRegistry
-					.getAvailable()
-					.filter((m) => isChat(m) && !config.exclude.includes(m.provider))
-					.map((m) => m.provider),
-			),
-		];
-		for (const provider of providers) {
-			if (profiles.has(provider)) continue;
-			register({ id: provider, name: `${ctx.modelRegistry.getProviderDisplayName(provider)} only`, providers: provider });
+	function registerProvider(provider: string, name: string) {
+		if (!profiles.has(provider)) register({ id: provider, name: `${name} only`, providers: provider });
+		for (const [alias, target] of Object.entries(readConfig().aliases)) {
+			if (target === provider && !profiles.has(alias)) register({ id: alias, name: `${name} only`, providers: provider });
 		}
 	}
 
-	// Registered before startup so `--model router/auto` resolves. It reads the registry per request,
-	// so it needs no provider list.
+	/**
+	 * Registers `router/<provider>` for each provider with credentials, and remembers the list.
+	 * pi resolves `--model` and a resumed session's model before session_start, so the next process
+	 * registers the remembered providers at load time; a new provider is selectable from then on.
+	 */
+	function syncProfiles(ctx: ExtensionContext) {
+		const config = readConfig();
+		const seen = new Map<string, string>();
+		for (const m of ctx.modelRegistry.getAvailable()) {
+			if (isChat(m) && !config.exclude.includes(m.provider)) {
+				seen.set(m.provider, ctx.modelRegistry.getProviderDisplayName(m.provider));
+			}
+		}
+		for (const [provider, name] of seen) registerProvider(provider, name);
+		setMeta("providers", JSON.stringify(Object.fromEntries(seen)));
+	}
+
+	// Registered at load time so `--model router/...` and resumed sessions resolve. Routing reads the
+	// registry per request, so these need no provider list of their own.
 	register({ id: "auto", name: "Auto (all providers)" });
+	try {
+		const known = JSON.parse(getMeta("providers") ?? "{}") as Record<string, string>;
+		for (const [provider, name] of Object.entries(known)) {
+			if (!readConfig().exclude.includes(provider)) registerProvider(provider, name);
+		}
+	} catch {}
 
 	pi.on("session_start", async (_event, ctx) => {
 		syncProfiles(ctx);
