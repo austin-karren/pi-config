@@ -169,7 +169,16 @@ function mergeFailures(...lists: TaskFailure[][]): TaskFailure[] {
 	return [...seen.values()].sort((a, b) => a.atMs - b.atMs);
 }
 
-function healthFrom(rows: readonly AttemptRow[], now: number): Map<string, Health> {
+/** Health per provider: an account failure such as credits or authentication hits every model of it. */
+function providerHealthFrom(rows: readonly AttemptRow[], now: number): Map<string, Health> {
+	return healthFrom(rows.map((row) => ({ ...row, model: "*" })), now, (row) => row.provider);
+}
+
+function healthFrom(
+	rows: readonly AttemptRow[],
+	now: number,
+	keyOf: (row: AttemptRow) => string = (row) => `${row.provider}/${row.model}`,
+): Map<string, Health> {
 	const byRef = new Map<string, Health>();
 	const lastSuccess = new Map<string, number>();
 	const lastFailure = new Map<string, number>();
@@ -177,7 +186,7 @@ function healthFrom(rows: readonly AttemptRow[], now: number): Map<string, Healt
 	const errors = new Map<string, { at: number; text: string }>();
 	const diagnostics = new Map<string, { at: number; data: unknown }>();
 	for (const row of rows) {
-		const key = `${row.provider}/${row.model}`;
+		const key = keyOf(row);
 		const h = byRef.get(key) ?? { requests: 0, failures: 0, consecutiveFailures: 0, lastSuccessMinutesAgo: null };
 		h.requests++;
 		if (row.outcome === "error") {
@@ -219,7 +228,12 @@ function atLeast(level: Level, floor: string | undefined): Level {
 	return floorIndex > LEVELS.indexOf(level) ? (floor as Level) : level;
 }
 
-function describe(model: Model<any>, bench: ModelBenchmarks | undefined, health: Health | undefined): string {
+function describe(
+	model: Model<any>,
+	bench: ModelBenchmarks | undefined,
+	health: Health | undefined,
+	providerHealth: Health | undefined,
+): string {
 	const parts: string[] = [`${model.name}, provider ${model.provider}`];
 	if (model.contextWindow) parts.push(`context ${model.contextWindow}`);
 	if (model.cost) parts.push(`price $${model.cost.input}/$${model.cost.output} per million tokens in/out`);
@@ -230,8 +244,13 @@ function describe(model: Model<any>, bench: ModelBenchmarks | undefined, health:
 			.join("; ");
 		if (top) parts.push(`benchmarks (Epoch AI): ${top}`);
 	} else parts.push("no benchmark data");
+	if (providerHealth && providerHealth.failures > 0) {
+		const err = providerHealth.lastError ? `, last error ${providerHealth.lastError.minutesAgo} min ago: ${providerHealth.lastError.text}` : "";
+		const ok = providerHealth.lastSuccessMinutesAgo === null ? "no success from any of its models in 24h" : `last success from any of its models ${providerHealth.lastSuccessMinutesAgo} min ago`;
+		parts.push(`provider ${model.provider} over all its models in 24h: ${providerHealth.requests} requests, ${providerHealth.failures} failed, ${providerHealth.consecutiveFailures} failed in a row, ${ok}${err}`);
+	}
 	if (health) {
-		parts.push(`last 24h ${health.requests} requests, ${health.failures} failed, ${health.consecutiveFailures} failed in a row`);
+		parts.push(`this model last 24h ${health.requests} requests, ${health.failures} failed, ${health.consecutiveFailures} failed in a row`);
 		parts.push(
 			health.lastSuccessMinutesAgo === null ? "no success in 24h" : `last success ${health.lastSuccessMinutesAgo} min ago`,
 		);
@@ -272,7 +291,9 @@ export default function (pi: ExtensionAPI) {
 		const classifier = classifierFor(ctx);
 		if (!classifier || offered.length === 0) return undefined;
 		const rows = attemptsSince(now - USAGE_WINDOW_MS);
-		const health = healthFrom(rows.filter((row) => now - row.at_ms <= HEALTH_WINDOW_MS), now);
+		const recent = rows.filter((row) => now - row.at_ms <= HEALTH_WINDOW_MS);
+		const health = healthFrom(recent, now);
+		const providerHealth = providerHealthFrom(recent, now);
 		const bench = benchmarksFor(offered);
 		const usage = usageSince(now - USAGE_WINDOW_MS);
 		const current = request.state?.model ?? (request.previous ? ref(request.previous.model) : undefined);
@@ -285,7 +306,7 @@ export default function (pi: ExtensionAPI) {
 		const criteria = Object.fromEntries(
 			offered.map((model) => {
 				const key = ref(model);
-				return [key, describe(model, bench.get(key), health.get(key))];
+				return [key, describe(model, bench.get(key), health.get(key), providerHealth.get(model.provider))];
 			}),
 		);
 		const questions = {
