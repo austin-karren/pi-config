@@ -12,6 +12,7 @@
  *   return the decision to the user. Rate limits wait for the reset instead.
  */
 
+import { appendFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext, ModelRoute, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
@@ -22,6 +23,7 @@ import {
 	type AttemptRow,
 	addNote,
 	attemptsSince,
+	failuresSince,
 	clearNotes,
 	closeStore,
 	notesSince,
@@ -33,7 +35,8 @@ const VIRTUAL_API = "pi-virtual";
 const CLASSIFIERS: Array<[provider: string, id: string]> = [["typesafe", "jev-latest"]];
 const MAX_TASK_FAILURES = 3;
 const MAX_RATE_LIMIT_WAITS = 12;
-const RATE_LIMIT_WAIT_MS = 60_000;
+/** Overridable so tests do not wait a real minute. */
+const RATE_LIMIT_WAIT_MS = Number(process.env.PI_ROUTER_WAIT_MS) || 60_000;
 const MAX_WAIT_MS = 5 * 60_000;
 const HEALTH_WINDOW_MS = 24 * 3_600_000;
 const USAGE_WINDOW_MS = 30 * 24 * 3_600_000;
@@ -138,6 +141,30 @@ function toFailure(message: AssistantMessage): TaskFailure {
 		atMs: message.timestamp ?? Date.now(),
 		rateLimit: TRANSIENT.test(error),
 	};
+}
+
+/** When the current task started: the last message the user wrote, or 0. */
+function taskStartMs(messages: readonly AgentMessage[]): number {
+	const last = messages.filter(isTaskMessage).at(-1);
+	return last && "timestamp" in last && typeof last.timestamp === "number" ? last.timestamp : 0;
+}
+
+/** Failed responses this session recorded since `sinceMs`, including ones pi dropped from the transcript to retry. */
+function sessionFailuresSince(session: string, sinceMs: number): TaskFailure[] {
+	if (!sinceMs) return [];
+	return failuresSince(session, sinceMs).map((row) => ({
+		ref: `${row.provider}/${row.model}`,
+		error: (row.error ?? "unknown error").slice(0, 400),
+		atMs: row.at_ms,
+		rateLimit: TRANSIENT.test(row.error ?? ""),
+	}));
+}
+
+/** One entry per failed response: the transcript and the store can both hold the same one. */
+function mergeFailures(...lists: TaskFailure[][]): TaskFailure[] {
+	const seen = new Map<string, TaskFailure>();
+	for (const failure of lists.flat()) seen.set(`${failure.ref}@${failure.atMs}`, failure);
+	return [...seen.values()].sort((a, b) => a.atMs - b.atMs);
 }
 
 function healthFrom(rows: readonly AttemptRow[], now: number): Map<string, Health> {
@@ -320,13 +347,18 @@ export default function (pi: ExtensionAPI) {
 				if (offered.length === 0) throw new Error(`router/${profile.id}: no models are available`);
 
 				const lastRef = request.state?.model ?? (request.failed ? ref(request.failed.model) : undefined);
-				const failures = taskFailures(request.messages, request.failed?.message, request.failed ? ref(request.failed.model) : undefined);
+				const direct = request.reason === "direct";
+				const failures = mergeFailures(
+					taskFailures(request.messages, request.failed?.message, request.failed ? ref(request.failed.model) : undefined),
+					sessionFailuresSince(ctx.sessionManager.getSessionId(), taskStartMs(request.messages)),
+				);
 				const hardFailures = failures.filter((f) => !f.rateLimit);
 				const waits = failures.filter((f) => f.rateLimit);
-				if (hardFailures.length >= MAX_TASK_FAILURES) {
+				// A summary (compaction) is not the task: it never stops at the cap and never waits.
+				if (!direct && hardFailures.length >= MAX_TASK_FAILURES) {
 					throw new Error(`router: ${hardFailures.length} attempts on this task failed. Send a message to retry; see /router-status.`);
 				}
-				if (waits.length > MAX_RATE_LIMIT_WAITS) {
+				if (!direct && waits.length > MAX_RATE_LIMIT_WAITS) {
 					throw new Error(`router: rate limited ${waits.length} times on this task. Send a message to retry.`);
 				}
 
@@ -338,7 +370,7 @@ export default function (pi: ExtensionAPI) {
 
 				// A rate limit with nothing better to try waits for the reset instead of failing the task.
 				const lastWait = waits.at(-1);
-				if (lastWait && lastWait.ref === picked) {
+				if (!direct && lastWait && lastWait.ref === picked) {
 					const wait = Math.min(MAX_WAIT_MS, RATE_LIMIT_WAIT_MS * waits.length);
 					const remaining = lastWait.atMs + wait - now;
 					if (remaining > 0) await sleep(remaining, request.signal);
@@ -346,6 +378,9 @@ export default function (pi: ExtensionAPI) {
 
 				const model = ctx.modelRegistry.find(picked.split("/")[0], picked.slice(picked.indexOf("/") + 1));
 				if (!model) throw new Error(`router: ${picked} is not in the catalog`);
+				if (process.env.PI_ROUTER_TRACE) {
+					appendFileSync(process.env.PI_ROUTER_TRACE, `${JSON.stringify({ reason: request.reason, by: decided ? "classifier" : "fallback", picked, thinking, failures: failures.map((f) => `${f.ref}:${f.rateLimit ? "transient" : "hard"}`), offered: pool.map(ref) })}\n`);
+				}
 				const state: RouterState = { model: picked, thinking: thinking as Level };
 				return { model, thinkingLevel: thinking, state } satisfies ModelRoute<RouterState>;
 			},
@@ -382,7 +417,8 @@ export default function (pi: ExtensionAPI) {
 	pi.on("message_end", async (event, ctx) => {
 		if (event.message.role !== "assistant") return;
 		const message = event.message as AssistantMessage;
-		if (!message.provider || !message.model) return;
+		// A routing failure names the virtual model; it says nothing about a provider.
+		if (!message.provider || !message.model || message.api === VIRTUAL_API) return;
 		const diagnostics: Record<string, unknown> = {};
 		for (const item of message.diagnostics ?? []) {
 			if (item.type === "claude-code.rate-limit" || item.type === "claude-code.turn-relay") diagnostics[item.type] = item.details;

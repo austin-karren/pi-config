@@ -329,3 +329,13 @@ export function loadBenchmarks(): BenchmarkSnapshot {
 			.all() as unknown as BenchmarkSnapshot["models"],
 	}));
 }
+
+export function failuresSince(session: string, sinceMs: number): AttemptRow[] {
+	return safe([], (handle) =>
+		handle
+			.prepare(
+				"SELECT provider, model, outcome, error, at_ms, diagnostics FROM attempts WHERE session = ? AND at_ms >= ? AND outcome = 'error' ORDER BY at_ms",
+			)
+			.all(session, sinceMs) as unknown as AttemptRow[],
+	);
+}
