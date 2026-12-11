@@ -49,6 +49,8 @@ const MAX_BLIND_WAIT_MS = Number(process.env.PI_ROUTER_MAX_WAIT_MS) || 30 * 60_0
 /** A provider that reported when its limit resets is waited for up to this long. */
 const MAX_RESET_WAIT_MS = Number(process.env.PI_ROUTER_MAX_RESET_WAIT_MS) || 6 * 3_600_000;
 const CLASSIFY_TIMEOUT_MS = 8_000;
+/** Reset times are often reported to the second; retrying right on it can still meet the limit. */
+const RESET_MARGIN_MS = 3_000;
 const HEALTH_WINDOW_MS = 24 * 3_600_000;
 const USAGE_WINDOW_MS = 30 * 24 * 3_600_000;
 const ROUTER_MARK = "[router]";
@@ -379,7 +381,8 @@ export default function (pi: ExtensionAPI) {
 		const diagnostic = latestDiagnostics(now - HEALTH_WINDOW_MS).find((row) => row.provider === providerOf(picked));
 		const reset = diagnostic ? reportedResetMs(safeJson(diagnostic.diagnostics), now) : undefined;
 		const backoff = last.atMs + Math.min(MAX_BACKOFF_MS, BACKOFF_MS * 2 ** (own.length - 1));
-		return { ms: Math.max(0, (reset ?? backoff) - now), reported: reset !== undefined };
+		const until = reset !== undefined ? reset + RESET_MARGIN_MS : backoff;
+		return { ms: Math.max(0, until - now), reported: reset !== undefined };
 	}
 
 	function trace(record: Record<string, unknown>) {
@@ -432,7 +435,7 @@ export default function (pi: ExtensionAPI) {
 					const firstTransient = failures.find((f) => f.transient)?.atMs ?? now;
 					const cap = wait.reported ? MAX_RESET_WAIT_MS : MAX_BLIND_WAIT_MS;
 					if (wait.ms > 0 && now + wait.ms - firstTransient > cap) {
-						const minutes = Math.round((now - firstTransient) / 60_000);
+						const minutes = Math.max(1, Math.ceil((now - firstTransient) / 60_000));
 						const until = new Date(now + wait.ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 						throw new RouterStop(
 							wait.reported
