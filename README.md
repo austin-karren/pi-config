@@ -60,8 +60,9 @@ When a request fails, the router takes the failed reply out of the model's conte
 continues, so the next pick sees the failure. Three failures that will not clear by themselves
 (out of credits, authentication, a missing model) end the turn with one message. When every
 candidate is rate limited, the router waits. If a provider reported its reset time, it waits for
-that, up to six hours. Otherwise it backs off for up to thirty minutes. A session pinned to one
-physical model is left to pi.
+that, up to six hours. Otherwise it backs off for up to thirty minutes. The wait shows only in
+the footer, so in `-p` or JSON mode a waiting pane prints nothing and looks busy. A session pinned
+to one physical model is left to pi.
 
 A compaction summary is a `direct` request. The classifier picks its model from the same health
 data, and pi retries that pick on failure. When another extension supplies the summary text, as

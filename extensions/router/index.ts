@@ -155,7 +155,7 @@ function taskFailures(
 	}
 	const taskStart = start >= 0 && "timestamp" in messages[start] ? Number(messages[start].timestamp) : 0;
 	if (taskStart) {
-			for (const row of failuresSince(session, taskStart)) {
+		for (const row of failuresSince(session, taskStart)) {
 			all.push(failure(`${row.provider}/${row.model}`, row.error ?? "unknown error", row.at_ms));
 		}
 	}
@@ -436,7 +436,7 @@ export default function (pi: ExtensionAPI) {
 					const cap = wait.reported ? MAX_RESET_WAIT_MS : MAX_BLIND_WAIT_MS;
 					if (wait.ms > 0 && now + wait.ms - firstTransient > cap) {
 						const minutes = Math.max(1, Math.ceil((now - firstTransient) / 60_000));
-						const until = new Date(now + wait.ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+						const until = new Date(now + wait.ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", timeZoneName: "short" });
 						throw new RouterStop(
 							wait.reported
 								? `${STOP_MARK} every model is busy until about ${until}. Send a message after that to continue.`
