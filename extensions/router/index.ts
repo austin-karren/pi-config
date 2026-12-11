@@ -484,14 +484,21 @@ export default function (pi: ExtensionAPI) {
 	// A failed task is not over: the same turn continues and the classifier reads why it failed.
 	pi.on("agent_before_settle", async (event, ctx) => {
 		if (event.outcome !== "error") return;
+		// Only a session on a router model has someone to pick another model. A session the user
+		// pinned to one model would just repeat the same failing call.
+		if (ctx.model?.provider !== "router" || !profiles.has(ctx.model.id)) return;
 		const last = [...ctx.sessionManager.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "assistant");
 		if (!last || last.type !== "message" || last.message.role !== "assistant") return;
 		const message = last.message as AssistantMessage;
 		if (!message.errorMessage) return;
-		const failures = taskFailures(
-			ctx.sessionManager.getBranch().flatMap((e) => (e.type === "message" ? [e.message] : [])),
+		const messages = ctx.sessionManager.getBranch().flatMap((e) => (e.type === "message" ? [e.message] : []));
+		const failures = mergeFailures(
+			taskFailures(messages),
+			sessionFailuresSince(ctx.sessionManager.getSessionId(), taskStartMs(messages)),
 		);
+		// The same caps route() applies, so a turn the router would refuse is not continued.
 		if (failures.filter((f) => !f.rateLimit).length >= MAX_TASK_FAILURES) return;
+		if (failures.filter((f) => f.rateLimit).length > MAX_RATE_LIMIT_WAITS) return;
 		return {
 			entries: [
 				...event.entries,
