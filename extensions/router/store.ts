@@ -1,18 +1,21 @@
 /**
  * router.db: what every pi process on this machine has learned about models, shared through one
  * SQLite file. Writes are single statements or short transactions, so concurrent lanes never lose
- * each other's rows. Every function degrades to "nothing known" when the database is unavailable:
- * the store informs routing and must never block it.
+ * each other's rows. Every function degrades to "nothing known" when the database is unavailable
+ * or busy: the store informs routing and must never hold it up.
  */
 
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 export const DB_PATH = process.env.PI_ROUTER_DB ?? join(getAgentDir(), "router.db");
 
-const BUSY_MS = 2_000;
+/** Short, so a lane holding a write lock delays routing by a fraction of a second, not seconds. */
+const BUSY_MS = 100;
+/** After a busy database, skip it for this long, so one route pays for the lock at most once. */
+const SKIP_AFTER_BUSY_MS = 2_000;
 /** After the database fails to open, wait this long before trying again, so routing stays fast. */
 const REOPEN_AFTER_MS = 30_000;
 
@@ -36,34 +39,21 @@ CREATE TABLE IF NOT EXISTS attempts (
 	diagnostics TEXT
 );
 CREATE INDEX IF NOT EXISTS attempts_at ON attempts (at_ms);
+CREATE INDEX IF NOT EXISTS attempts_model ON attempts (provider, model, at_ms);
+CREATE INDEX IF NOT EXISTS attempts_session ON attempts (session, at_ms);
 CREATE TABLE IF NOT EXISTS notes (
 	id INTEGER PRIMARY KEY,
 	at_ms INTEGER NOT NULL,
 	about TEXT,
 	text TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS benchmarks (
-	model_key TEXT NOT NULL,
-	benchmark TEXT NOT NULL,
-	effort TEXT NOT NULL,
-	score REAL NOT NULL,
-	PRIMARY KEY (model_key, benchmark, effort)
-);
-CREATE TABLE IF NOT EXISTS benchmark_info (
-	name TEXT PRIMARY KEY,
-	released TEXT,
-	superseded_by TEXT
-);
-CREATE TABLE IF NOT EXISTS benchmark_models (
-	model_key TEXT PRIMARY KEY,
-	display_name TEXT,
-	organization TEXT,
-	released TEXT
-);
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
 	value TEXT
 );
+DROP TABLE IF EXISTS benchmarks;
+DROP TABLE IF EXISTS benchmark_info;
+DROP TABLE IF EXISTS benchmark_models;
 `;
 
 export interface Attempt {
@@ -87,13 +77,30 @@ export interface Attempt {
 	diagnostics?: Record<string, unknown>;
 }
 
-export interface AttemptRow {
+export interface FailureRow {
 	provider: string;
 	model: string;
-	outcome: string;
+	reason: string | null;
 	error: string | null;
 	at_ms: number;
-	diagnostics: string | null;
+}
+
+/** One model's or one provider's record over a window. */
+export interface HealthRow {
+	key: string;
+	requests: number;
+	failures: number;
+	/** Failed responses since the last successful one. */
+	streak: number;
+	last_ok: number | null;
+	last_err: number | null;
+	last_error: string | null;
+}
+
+export interface DiagnosticRow {
+	provider: string;
+	at_ms: number;
+	diagnostics: string;
 }
 
 export interface UsageRow {
@@ -110,24 +117,26 @@ export interface Note {
 	text: string;
 }
 
-export interface BenchmarkRow {
-	model_key: string;
-	benchmark: string;
-	effort: string;
-	score: number;
-}
-
 let db: DatabaseSync | undefined;
 let failedAt = 0;
+let busyUntil = 0;
 
 function pause(ms: number): void {
 	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+function restrict(): void {
+	for (const path of [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`]) {
+		try {
+			chmodSync(path, 0o600);
+		} catch {}
+	}
+}
+
 function database(): DatabaseSync | undefined {
 	if (db) return db;
 	if (Date.now() - failedAt < REOPEN_AFTER_MS) return undefined;
-	for (let attempt = 1; attempt <= 5; attempt++) {
+	for (let attempt = 1; attempt <= 3; attempt++) {
 		let next: DatabaseSync | undefined;
 		try {
 			mkdirSync(dirname(DB_PATH), { recursive: true });
@@ -138,13 +147,14 @@ function database(): DatabaseSync | undefined {
 				next.exec("PRAGMA journal_mode = WAL");
 			} catch {}
 			next.exec(SCHEMA);
+			restrict();
 			db = next;
 			return db;
 		} catch {
 			try {
 				next?.close();
 			} catch {}
-			pause(50 * attempt);
+			pause(20 * attempt);
 		}
 	}
 	failedAt = Date.now();
@@ -152,11 +162,13 @@ function database(): DatabaseSync | undefined {
 }
 
 function safe<T>(fallback: T, use: (db: DatabaseSync) => T): T {
+	if (Date.now() < busyUntil) return fallback;
 	const handle = database();
 	if (!handle) return fallback;
 	try {
 		return use(handle);
-	} catch {
+	} catch (error) {
+		if (/busy|locked/i.test(String((error as Error)?.message))) busyUntil = Date.now() + SKIP_AFTER_BUSY_MS;
 		return fallback;
 	}
 }
@@ -168,7 +180,7 @@ export function closeStore(): void {
 	db = undefined;
 }
 
-/** Inserts one response; a response already recorded (same key) is left as it is. */
+/** Inserts responses; one already recorded (same key) is left as it is. */
 export function recordAttempts(attempts: readonly Attempt[]): void {
 	if (attempts.length === 0) return;
 	safe(undefined, (handle) => {
@@ -207,13 +219,61 @@ export function recordAttempts(attempts: readonly Attempt[]): void {
 	});
 }
 
-export function attemptsSince(sinceMs: number): AttemptRow[] {
+/** Failed responses of one session since `sinceMs`, including ones pi dropped from the transcript to retry. */
+export function failuresSince(session: string, sinceMs: number): FailureRow[] {
 	return safe([], (handle) =>
 		handle
 			.prepare(
-				"SELECT provider, model, outcome, error, at_ms, diagnostics FROM attempts WHERE at_ms > ? ORDER BY at_ms",
+				"SELECT provider, model, reason, error, at_ms FROM attempts WHERE session = ? AND at_ms >= ? AND outcome = 'error' ORDER BY at_ms",
 			)
-			.all(sinceMs) as unknown as AttemptRow[],
+			.all(session, sinceMs) as unknown as FailureRow[],
+	);
+}
+
+const MODEL_HEALTH = `
+WITH h AS (
+	SELECT provider, model, COUNT(*) AS requests, SUM(outcome = 'error') AS failures,
+		MAX(CASE WHEN outcome = 'stop' THEN at_ms END) AS last_ok,
+		MAX(CASE WHEN outcome = 'error' THEN at_ms END) AS last_err
+	FROM attempts WHERE at_ms > ?1 GROUP BY provider, model
+)
+SELECT provider || '/' || model AS key, requests, failures, last_ok, last_err,
+	(SELECT COUNT(*) FROM attempts e WHERE e.provider = h.provider AND e.model = h.model
+		AND e.outcome = 'error' AND e.at_ms > COALESCE(h.last_ok, ?1)) AS streak,
+	(SELECT substr(e.error, 1, 300) FROM attempts e WHERE e.provider = h.provider AND e.model = h.model
+		AND e.at_ms = h.last_err LIMIT 1) AS last_error
+FROM h`;
+
+const PROVIDER_HEALTH = `
+WITH h AS (
+	SELECT provider, COUNT(*) AS requests, SUM(outcome = 'error') AS failures,
+		MAX(CASE WHEN outcome = 'stop' THEN at_ms END) AS last_ok,
+		MAX(CASE WHEN outcome = 'error' THEN at_ms END) AS last_err
+	FROM attempts WHERE at_ms > ?1 GROUP BY provider
+)
+SELECT provider AS key, requests, failures, last_ok, last_err,
+	(SELECT COUNT(*) FROM attempts e WHERE e.provider = h.provider
+		AND e.outcome = 'error' AND e.at_ms > COALESCE(h.last_ok, ?1)) AS streak,
+	(SELECT substr(e.error, 1, 300) FROM attempts e WHERE e.provider = h.provider
+		AND e.at_ms = h.last_err LIMIT 1) AS last_error
+FROM h`;
+
+/** Each model's (`provider/model`) or each provider's record since `sinceMs`, aggregated in SQL. */
+export function health(sinceMs: number, by: "model" | "provider"): HealthRow[] {
+	return safe([], (handle) => handle.prepare(by === "model" ? MODEL_HEALTH : PROVIDER_HEALTH).all(sinceMs) as unknown as HealthRow[]);
+}
+
+/** The newest diagnostics each provider attached to a response since `sinceMs`. */
+export function latestDiagnostics(sinceMs: number): DiagnosticRow[] {
+	return safe([], (handle) =>
+		handle
+			.prepare(
+				`SELECT a.provider, a.at_ms, a.diagnostics FROM attempts a
+				WHERE a.diagnostics IS NOT NULL AND a.at_ms > ?1 AND a.at_ms = (
+					SELECT MAX(b.at_ms) FROM attempts b WHERE b.provider = a.provider AND b.diagnostics IS NOT NULL AND b.at_ms > ?1
+				)`,
+			)
+			.all(sinceMs) as unknown as DiagnosticRow[],
 	);
 }
 
@@ -266,76 +326,4 @@ export function setMeta(key: string, value: string): void {
 	safe(undefined, (handle) => {
 		handle.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(key, value);
 	});
-}
-
-/**
- * Takes a job for this process unless another process took it less than `staleMs` ago, so a
- * machine-wide job such as the benchmark download runs once, not once per lane.
- */
-export function claim(key: string, staleMs: number): boolean {
-	return safe(false, (handle) => {
-		handle.exec("BEGIN IMMEDIATE");
-		try {
-			const row = handle.prepare("SELECT value FROM meta WHERE key = ?").get(key) as { value: string } | undefined;
-			const now = Date.now();
-			if (row && now - Number(row.value) < staleMs) {
-				handle.exec("COMMIT");
-				return false;
-			}
-			handle.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(key, String(now));
-			handle.exec("COMMIT");
-			return true;
-		} catch (error) {
-			handle.exec("ROLLBACK");
-			throw error;
-		}
-	});
-}
-
-export interface BenchmarkSnapshot {
-	scores: BenchmarkRow[];
-	info: Array<{ name: string; released: string | null; superseded_by: string | null }>;
-	models: Array<{ model_key: string; display_name: string | null; organization: string | null; released: string | null }>;
-}
-
-/** Replaces all benchmark data in one transaction, so readers see the old set or the new one. */
-export function replaceBenchmarks(snapshot: BenchmarkSnapshot): void {
-	safe(undefined, (handle) => {
-		handle.exec("BEGIN IMMEDIATE");
-		try {
-			handle.exec("DELETE FROM benchmarks; DELETE FROM benchmark_info; DELETE FROM benchmark_models;");
-			const score = handle.prepare("INSERT OR REPLACE INTO benchmarks (model_key, benchmark, effort, score) VALUES (?, ?, ?, ?)");
-			for (const row of snapshot.scores) score.run(row.model_key, row.benchmark, row.effort, row.score);
-			const info = handle.prepare("INSERT OR REPLACE INTO benchmark_info (name, released, superseded_by) VALUES (?, ?, ?)");
-			for (const row of snapshot.info) info.run(row.name, row.released, row.superseded_by);
-			const model = handle.prepare(
-				"INSERT OR REPLACE INTO benchmark_models (model_key, display_name, organization, released) VALUES (?, ?, ?, ?)",
-			);
-			for (const row of snapshot.models) model.run(row.model_key, row.display_name, row.organization, row.released);
-			handle.exec("COMMIT");
-		} catch (error) {
-			handle.exec("ROLLBACK");
-			throw error;
-		}
-	});
-}
-
-export function loadBenchmarks(): BenchmarkSnapshot {
-	return safe({ scores: [], info: [], models: [] }, (handle) => ({
-		scores: handle.prepare("SELECT model_key, benchmark, effort, score FROM benchmarks").all() as unknown as BenchmarkRow[],
-		info: handle.prepare("SELECT name, released, superseded_by FROM benchmark_info").all() as unknown as BenchmarkSnapshot["info"],
-		models: handle
-			.prepare("SELECT model_key, display_name, organization, released FROM benchmark_models")
-			.all() as unknown as BenchmarkSnapshot["models"],
-	}));
-}
-
-export function failuresSince(session: string, sinceMs: number): AttemptRow[] {
-	return safe([], (handle) =>
-		handle
-			.prepare(
-				"SELECT provider, model, outcome, error, at_ms, diagnostics FROM attempts WHERE session = ? AND at_ms >= ? AND outcome = 'error' ORDER BY at_ms",
-			)
-			.all(session, sinceMs) as unknown as AttemptRow[],
-	);
 }

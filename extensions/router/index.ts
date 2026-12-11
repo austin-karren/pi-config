@@ -5,44 +5,55 @@
  * - `router/auto` offers every chat model with credentials, minus the providers in router.json.
  * - `router/<provider>` is the same routing with that provider's models only.
  * - Each request goes to the classifier with the task, the recent conversation, each candidate's
- *   benchmarks, price and recent health, what each provider has cost, the user's notes and
- *   preferences, and the attempts that already failed on this task.
- * - A failed response is recorded and the same task continues: the classifier reads the error and
- *   picks again. Three failures for a task that did not come from a rate limit stop the loop and
- *   return the decision to the user. Rate limits wait for the reset instead.
+ *   price, context window and recent health, its provider's health and newest diagnostic, what each
+ *   provider has cost, the user's notes and preferences, and the attempts that failed on this task.
+ * - A failed response is recorded and the same turn continues: the classifier reads the error and
+ *   picks again. Without a classifier the router still moves off a model that failed on this task.
+ * - Three failures that will not clear by themselves end the turn. When every candidate is rate
+ *   limited the router waits: until the reset time a provider reported, or with a growing backoff,
+ *   and ends the turn with one message once the wait would pass MAX_WAIT_TOTAL_MS.
+ * - A compaction summary is a `direct` request: the classifier picks its model from the same health
+ *   data, so a provider other lanes saw rate limited is avoided. pi retries that pick itself.
  */
 
 import { appendFileSync } from "node:fs";
-import type { ExtensionAPI, ExtensionContext, ModelRoute, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
-import { type ModelBenchmarks, benchmarksFor, syncBenchmarks } from "./benchmarks";
+import { type AssistantMessage, type Model, isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext, ModelRoute, ModelRouteRequest } from "@earendil-works/pi-coding-agent";
 import { type RouterConfig, readConfig, writeConfig } from "./config";
 import {
 	type Attempt,
-	type AttemptRow,
+	type HealthRow,
 	addNote,
-	attemptsSince,
-	failuresSince,
 	clearNotes,
 	closeStore,
+	failuresSince,
+	getMeta,
+	health,
+	latestDiagnostics,
 	notesSince,
 	recordAttempts,
-	getMeta,
 	setMeta,
 	usageSince,
 } from "./store";
 
+const ROUTER_PROVIDER = "router";
 const VIRTUAL_API = "pi-virtual";
 const CLASSIFIERS: Array<[provider: string, id: string]> = [["typesafe", "jev-latest"]];
 const MAX_TASK_FAILURES = 3;
-const MAX_RATE_LIMIT_WAITS = 12;
-/** Overridable so tests do not wait a real minute. */
-const RATE_LIMIT_WAIT_MS = Number(process.env.PI_ROUTER_WAIT_MS) || 60_000;
-const MAX_WAIT_MS = 5 * 60_000;
+/** Overridable so tests do not wait real minutes. */
+const BACKOFF_MS = Number(process.env.PI_ROUTER_WAIT_MS) || 60_000;
+const MAX_BACKOFF_MS = 5 * 60_000;
+/** With no reset time reported, a turn backs off for at most this long in total, then ends with one message. */
+const MAX_BLIND_WAIT_MS = Number(process.env.PI_ROUTER_MAX_WAIT_MS) || 30 * 60_000;
+/** A provider that reported when its limit resets is waited for up to this long. */
+const MAX_RESET_WAIT_MS = Number(process.env.PI_ROUTER_MAX_RESET_WAIT_MS) || 6 * 3_600_000;
+const CLASSIFY_TIMEOUT_MS = 8_000;
 const HEALTH_WINDOW_MS = 24 * 3_600_000;
 const USAGE_WINDOW_MS = 30 * 24 * 3_600_000;
 const ROUTER_MARK = "[router]";
+/** Errors the router throws itself start with this, so the router never reads them as provider failures. */
+const STOP_MARK = "Router stopped:";
 const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
 type Level = (typeof LEVELS)[number];
 const THINKING: Record<string, string> = {
@@ -51,10 +62,11 @@ const THINKING: Record<string, string> = {
 	high: "the hardest design or debugging; rare",
 };
 /**
- * Failures that clear on their own: a rate limit, an overload, or a dropped connection. The
- * router switches away from them like any failure, and waits for them when nothing else is left.
+ * Failures that clear by themselves: a rate limit, an overload, or a dropped connection. The
+ * router moves away from them like any failure, and waits for them when nothing else is left.
  */
-const TRANSIENT = /rate.?limit|\b429\b|too many requests|overloaded|at capacity|high demand|\b50[234]\b|\b529\b|connection lost|connection reset|socket hang up|ETIMEDOUT|ECONNREFUSED|ECONNRESET|EAI_AGAIN|DNS|timed? ?out/i;
+const TRANSIENT =
+	/rate.?limit|\b429\b|too many requests|overloaded|at capacity|high demand|\b50[234]\b|\b529\b|connection lost|connection reset|socket hang up|ETIMEDOUT|ECONNREFUSED|ECONNRESET|EAI_AGAIN|DNS|timed? ?out/i;
 
 interface RouterState {
 	model: string;
@@ -62,30 +74,27 @@ interface RouterState {
 }
 
 interface Profile {
-	/** `auto`, or a provider id. */
+	/** `auto`, or the provider this profile is limited to. */
 	id: string;
 	name: string;
-	providers?: string;
-}
-
-interface Health {
-	requests: number;
-	failures: number;
-	consecutiveFailures: number;
-	lastSuccessMinutesAgo: number | null;
-	lastError?: { minutesAgo: number; text: string };
-	/** The provider's newest diagnostic, as the response carried it. */
-	diagnostic?: { minutesAgo: number; data: unknown };
+	provider?: string;
 }
 
 interface TaskFailure {
 	ref: string;
 	error: string;
 	atMs: number;
-	rateLimit: boolean;
+	transient: boolean;
+}
+
+interface Pick {
+	model: string;
+	thinking: Level;
+	by: "classifier" | "fallback";
 }
 
 const ref = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
+const providerOf = (key: string) => key.slice(0, key.indexOf("/"));
 
 function isChat(model: { api: string; type?: string }): boolean {
 	return model.api !== VIRTUAL_API && model.type !== "classifier";
@@ -101,14 +110,13 @@ function textOf(message: AgentMessage | undefined): string {
 		.join("\n");
 }
 
-/** A user message the router wrote itself is not a new task. */
+/** A message the router wrote itself is not a new task. */
 function isTaskMessage(message: AgentMessage): boolean {
 	return message.role === "user" && !textOf(message).startsWith(ROUTER_MARK);
 }
 
 function lastUserText(messages: readonly AgentMessage[]): string {
-	const last = messages.filter((m) => m.role === "user" && !textOf(m).startsWith(ROUTER_MARK)).at(-1);
-	return textOf(last);
+	return textOf(messages.filter(isTaskMessage).at(-1));
 }
 
 function recentTurns(messages: readonly AgentMessage[], count = 6): Array<{ role: string; text: string }> {
@@ -123,104 +131,38 @@ function recentTurns(messages: readonly AgentMessage[], count = 6): Array<{ role
 	return turns;
 }
 
-/** Failed responses since the last task the user wrote, plus the one a retry is replacing. */
-function taskFailures(messages: readonly AgentMessage[], failed?: AssistantMessage, failedRef?: string): TaskFailure[] {
-	const failures: TaskFailure[] = [];
-	const start = messages.findLastIndex(isTaskMessage) + 1;
-	for (const message of messages.slice(start)) {
+function failure(key: string, error: string, atMs: number): TaskFailure {
+	return { ref: key, error: error.slice(0, 400), atMs, transient: TRANSIENT.test(error) };
+}
+
+/**
+ * Failed responses of the current task: those still in the transcript, those pi dropped to retry
+ * (router.db has them), and the one a retry is replacing. The router's own errors are left out.
+ */
+function taskFailures(
+	messages: readonly AgentMessage[],
+	session: string,
+	failed?: { ref: string; message: AssistantMessage },
+): TaskFailure[] {
+	const all: TaskFailure[] = [];
+	const start = messages.findLastIndex(isTaskMessage);
+	for (const message of messages.slice(start + 1)) {
 		if (message.role !== "assistant" || message.stopReason !== "error") continue;
-		failures.push(toFailure(message));
+		if (message.api === VIRTUAL_API) continue;
+		all.push(failure(`${message.provider}/${message.model}`, message.errorMessage ?? "unknown error", message.timestamp));
 	}
-	if (failed && failedRef) failures.push({ ...toFailure(failed), ref: failedRef });
-	return failures;
-}
-
-function toFailure(message: AssistantMessage): TaskFailure {
-	const error = message.errorMessage ?? "unknown error";
-	return {
-		ref: `${message.provider}/${message.model}`,
-		error: error.slice(0, 400),
-		atMs: message.timestamp ?? Date.now(),
-		rateLimit: TRANSIENT.test(error),
-	};
-}
-
-/** When the current task started: the last message the user wrote, or 0. */
-function taskStartMs(messages: readonly AgentMessage[]): number {
-	const last = messages.filter(isTaskMessage).at(-1);
-	return last && "timestamp" in last && typeof last.timestamp === "number" ? last.timestamp : 0;
-}
-
-/** Failed responses this session recorded since `sinceMs`, including ones pi dropped from the transcript to retry. */
-function sessionFailuresSince(session: string, sinceMs: number): TaskFailure[] {
-	if (!sinceMs) return [];
-	return failuresSince(session, sinceMs).map((row) => ({
-		ref: `${row.provider}/${row.model}`,
-		error: (row.error ?? "unknown error").slice(0, 400),
-		atMs: row.at_ms,
-		rateLimit: TRANSIENT.test(row.error ?? ""),
-	}));
-}
-
-/** One entry per failed response: the transcript and the store can both hold the same one. */
-function mergeFailures(...lists: TaskFailure[][]): TaskFailure[] {
-	const seen = new Map<string, TaskFailure>();
-	for (const failure of lists.flat()) seen.set(`${failure.ref}@${failure.atMs}`, failure);
-	return [...seen.values()].sort((a, b) => a.atMs - b.atMs);
-}
-
-/** Health per provider: an account failure such as credits or authentication hits every model of it. */
-function providerHealthFrom(rows: readonly AttemptRow[], now: number): Map<string, Health> {
-	return healthFrom(rows.map((row) => ({ ...row, model: "*" })), now, (row) => row.provider);
-}
-
-function healthFrom(
-	rows: readonly AttemptRow[],
-	now: number,
-	keyOf: (row: AttemptRow) => string = (row) => `${row.provider}/${row.model}`,
-): Map<string, Health> {
-	const byRef = new Map<string, Health>();
-	const lastSuccess = new Map<string, number>();
-	const lastFailure = new Map<string, number>();
-	const streak = new Map<string, number>();
-	const errors = new Map<string, { at: number; text: string }>();
-	const diagnostics = new Map<string, { at: number; data: unknown }>();
-	for (const row of rows) {
-		const key = keyOf(row);
-		const h = byRef.get(key) ?? { requests: 0, failures: 0, consecutiveFailures: 0, lastSuccessMinutesAgo: null };
-		h.requests++;
-		if (row.outcome === "error") {
-			h.failures++;
-			streak.set(key, (streak.get(key) ?? 0) + 1);
-			lastFailure.set(key, row.at_ms);
-			errors.set(key, { at: row.at_ms, text: (row.error ?? "").slice(0, 300) });
-		} else if (row.outcome === "stop") {
-			streak.set(key, 0);
-			lastSuccess.set(key, row.at_ms);
+	const taskStart = start >= 0 && "timestamp" in messages[start] ? Number(messages[start].timestamp) : 0;
+	if (taskStart) {
+			for (const row of failuresSince(session, taskStart)) {
+			all.push(failure(`${row.provider}/${row.model}`, row.error ?? "unknown error", row.at_ms));
 		}
-		if (row.diagnostics) diagnostics.set(key, { at: row.at_ms, data: safeJson(row.diagnostics) });
-		byRef.set(key, h);
 	}
-	for (const [key, h] of byRef) {
-		h.consecutiveFailures = streak.get(key) ?? 0;
-		const success = lastSuccess.get(key);
-		if (success !== undefined) h.lastSuccessMinutesAgo = Math.round((now - success) / 60_000);
-		const error = errors.get(key);
-		if (error && lastFailure.get(key) === error.at) {
-			h.lastError = { minutesAgo: Math.round((now - error.at) / 60_000), text: error.text };
-		}
-		const diagnostic = diagnostics.get(key);
-		if (diagnostic) h.diagnostic = { minutesAgo: Math.round((now - diagnostic.at) / 60_000), data: diagnostic.data };
+	if (failed && failed.message.api !== VIRTUAL_API) {
+		all.push(failure(failed.ref, failed.message.errorMessage ?? "unknown error", failed.message.timestamp));
 	}
-	return byRef;
-}
-
-function safeJson(text: string): unknown {
-	try {
-		return JSON.parse(text);
-	} catch {
-		return text;
-	}
+	const unique = new Map<string, TaskFailure>();
+	for (const f of all) unique.set(`${f.ref}@${f.atMs}`, f);
+	return [...unique.values()].sort((a, b) => a.atMs - b.atMs);
 }
 
 function atLeast(level: Level, floor: string | undefined): Level {
@@ -228,48 +170,74 @@ function atLeast(level: Level, floor: string | undefined): Level {
 	return floorIndex > LEVELS.indexOf(level) ? (floor as Level) : level;
 }
 
-function describe(
-	model: Model<any>,
-	bench: ModelBenchmarks | undefined,
-	health: Health | undefined,
-	providerHealth: Health | undefined,
-): string {
-	const parts: string[] = [`${model.name}, provider ${model.provider}`];
-	if (model.contextWindow) parts.push(`context ${model.contextWindow}`);
-	if (model.cost) parts.push(`price $${model.cost.input}/$${model.cost.output} per million tokens in/out`);
-	if (bench?.matched) {
-		const top = Object.entries(bench.scores)
-			.slice(0, 8)
-			.map(([name, score]) => `${name} ${score}`)
-			.join("; ");
-		if (top) parts.push(`benchmarks (Epoch AI): ${top}`);
-	} else parts.push("no benchmark data");
-	if (providerHealth && providerHealth.failures > 0) {
-		const err = providerHealth.lastError ? `, last error ${providerHealth.lastError.minutesAgo} min ago: ${providerHealth.lastError.text}` : "";
-		const ok = providerHealth.lastSuccessMinutesAgo === null ? "no success from any of its models in 24h" : `last success from any of its models ${providerHealth.lastSuccessMinutesAgo} min ago`;
-		parts.push(`provider ${model.provider} over all its models in 24h: ${providerHealth.requests} requests, ${providerHealth.failures} failed, ${providerHealth.consecutiveFailures} failed in a row, ${ok}${err}`);
+function minutesAgo(atMs: number | null, now: number): number | null {
+	return atMs === null ? null : Math.round((now - atMs) / 60_000);
+}
+
+function healthText(label: string, row: HealthRow | undefined, now: number): string | undefined {
+	if (!row) return undefined;
+	const ok = row.last_ok === null ? "no success in 24h" : `last success ${minutesAgo(row.last_ok, now)} min ago`;
+	const err = row.last_error ? `, last error ${minutesAgo(row.last_err, now)} min ago: ${row.last_error}` : "";
+	return `${label} last 24h: ${row.requests} requests, ${row.failures} failed, ${row.streak} failed since the last success, ${ok}${err}`;
+}
+
+/**
+ * The time a provider reported its limit resets, from the newest diagnostic it attached to a
+ * response. Read generically: any `resetsAt` (seconds or milliseconds) under a diagnostic that
+ * also reports a status other than allowed.
+ */
+function reportedResetMs(diagnostics: unknown, now: number): number | undefined {
+	let best: number | undefined;
+	const visit = (value: unknown, depth: number) => {
+		if (!value || typeof value !== "object" || depth > 4) return;
+		const record = value as Record<string, unknown>;
+		const status = typeof record.status === "string" ? record.status : undefined;
+		const reset = typeof record.resetsAt === "number" ? record.resetsAt : undefined;
+		if (reset !== undefined && status !== undefined && !status.startsWith("allowed")) {
+			const ms = reset < 1e12 ? reset * 1000 : reset;
+			if (ms > now && (best === undefined || ms > best)) best = ms;
+		}
+		for (const child of Object.values(record)) visit(child, depth + 1);
+	};
+	visit(diagnostics, 0);
+	return best;
+}
+
+function safeJson(text: string): unknown {
+	try {
+		return JSON.parse(text);
+	} catch {
+		return undefined;
 	}
-	if (health) {
-		parts.push(`this model last 24h ${health.requests} requests, ${health.failures} failed, ${health.consecutiveFailures} failed in a row`);
-		parts.push(
-			health.lastSuccessMinutesAgo === null ? "no success in 24h" : `last success ${health.lastSuccessMinutesAgo} min ago`,
-		);
-		if (health.lastError) parts.push(`last error ${health.lastError.minutesAgo} min ago: ${health.lastError.text}`);
-		if (health.diagnostic) parts.push(`provider diagnostic ${health.diagnostic.minutesAgo} min ago: ${JSON.stringify(health.diagnostic.data).slice(0, 300)}`);
+}
+
+/**
+ * Ends the turn. pi retries errors whose text looks transient, so a stop message that would read
+ * that way loses the quoted detail rather than be retried.
+ */
+class RouterStop extends Error {
+	constructor(message: string, detail?: string) {
+		const withDetail = detail ? `${message} Last error: ${detail.slice(0, 200)}` : message;
+		const probe = { role: "assistant", stopReason: "error", errorMessage: withDetail, content: [] } as unknown as AssistantMessage;
+		super(isRetryableAssistantError(probe) ? message : withDetail);
 	}
-	return parts.join(". ");
 }
 
 export default function (pi: ExtensionAPI) {
 	const profiles = new Map<string, Profile>();
 
-	/** Chat models the router may offer, read from pi's registry on every call. */
+	/** Chat models a profile may offer, read from pi's registry on every call. */
 	function candidates(ctx: ExtensionContext, profile: Profile, config: RouterConfig): Model<any>[] {
 		return ctx.modelRegistry
 			.getAvailable()
 			.filter((model) => isChat(model))
 			.filter((model) => !config.exclude.includes(model.provider))
-			.filter((model) => !profile.providers || model.provider === profile.providers);
+			.filter((model) => !profile.provider || model.provider === profile.provider);
+	}
+
+	function fitting(models: Model<any>[], tokens: number): Model<any>[] {
+		const fits = models.filter((m) => !m.contextWindow || m.contextWindow >= tokens * 1.1);
+		return fits.length > 0 ? fits : [...models].sort((a, b) => (b.contextWindow ?? 0) - (a.contextWindow ?? 0)).slice(0, 1);
 	}
 
 	function classifierFor(ctx: ExtensionContext) {
@@ -280,65 +248,99 @@ export default function (pi: ExtensionAPI) {
 		return undefined;
 	}
 
+	/**
+	 * Without a classifier answer, keep the current model unless it failed on this task; otherwise
+	 * take a model that has not failed on this task, preferring another provider after a hard failure.
+	 * When everything failed, the transient failure that is oldest is the best bet.
+	 */
+	function fallback(pool: Model<any>[], current: string | undefined, failures: TaskFailure[]): string {
+		const failed = new Set(failures.map((f) => f.ref));
+		const hardProviders = new Set(failures.filter((f) => !f.transient).map((f) => providerOf(f.ref)));
+		if (current && !failed.has(current) && pool.some((m) => ref(m) === current)) return current;
+		const clean = pool.filter((m) => !failed.has(ref(m)));
+		const best = clean.find((m) => !hardProviders.has(m.provider)) ?? clean[0];
+		if (best) return ref(best);
+		const lastTransient = new Map<string, number>();
+		for (const f of failures) if (f.transient) lastTransient.set(f.ref, f.atMs);
+		const waitable = pool.filter((m) => lastTransient.has(ref(m)) && !hardProviders.has(m.provider));
+		waitable.sort((a, b) => (lastTransient.get(ref(a)) ?? 0) - (lastTransient.get(ref(b)) ?? 0));
+		return ref(waitable[0] ?? pool[0]);
+	}
+
 	async function classify(
-		request: ModelRouteRequest<RouterState>,
 		ctx: ExtensionContext,
+		messages: readonly AgentMessage[],
 		offered: Model<any>[],
 		failures: TaskFailure[],
+		current: string | undefined,
+		reason: string,
 		config: RouterConfig,
 		now: number,
-	): Promise<{ model: string; thinking: Level } | undefined> {
+		signal?: AbortSignal,
+	): Promise<Pick | undefined> {
 		const classifier = classifierFor(ctx);
 		if (!classifier || offered.length === 0) return undefined;
-		const rows = attemptsSince(now - USAGE_WINDOW_MS);
-		const recent = rows.filter((row) => now - row.at_ms <= HEALTH_WINDOW_MS);
-		const health = healthFrom(recent, now);
-		const providerHealth = providerHealthFrom(recent, now);
-		const bench = benchmarksFor(offered);
-		const usage = usageSince(now - USAGE_WINDOW_MS);
-		const current = request.state?.model ?? (request.previous ? ref(request.previous.model) : undefined);
-		const notes = notesSince(now - USAGE_WINDOW_MS).map((n) => ({
-			minutesAgo: Math.round((now - n.atMs) / 60_000),
-			about: n.about,
-			text: n.text,
-		}));
+		const since = now - HEALTH_WINDOW_MS;
+		const models = new Map(health(since, "model").map((row) => [row.key, row]));
+		const providers = new Map(health(since, "provider").map((row) => [row.key, row]));
+		const diagnostics = new Map(latestDiagnostics(since).map((row) => [row.provider, row]));
+		const failedHere = new Set(failures.map((f) => f.ref));
 
 		const criteria = Object.fromEntries(
 			offered.map((model) => {
 				const key = ref(model);
-				return [key, describe(model, bench.get(key), health.get(key), providerHealth.get(model.provider))];
+				const parts: string[] = [`${model.name}, provider ${model.provider}`];
+				if (model.contextWindow) parts.push(`context ${model.contextWindow} tokens`);
+				if (model.cost) parts.push(`list price $${model.cost.input}/$${model.cost.output} per million tokens in/out`);
+				if (failedHere.has(key)) parts.push("FAILED ON THIS TASK; see failedThisTask");
+				const provider = healthText(`provider ${model.provider} (all its models)`, providers.get(model.provider), now);
+				if (provider) parts.push(provider);
+				const own = healthText("this model", models.get(key), now);
+				if (own) parts.push(own);
+				const diagnostic = diagnostics.get(model.provider);
+				if (diagnostic) {
+					parts.push(`provider diagnostic ${minutesAgo(diagnostic.at_ms, now)} min ago: ${diagnostic.diagnostics.slice(0, 400)}`);
+				}
+				if (key === current) parts.push("current model: staying keeps the prompt cache");
+				return [key, parts.join(". ")];
 			}),
 		);
-		const questions = {
-			model: {
-				type: "choice" as const,
-				instructions:
-					"Pick the model that should do the work in `prompt`. Every choice is available and fits the conversation. Weigh the task against each choice's benchmarks and price, its recent health, what each provider has cost (`usage`), the user's `notes` and `userPreferences`, and `failedThisTask`: attempts on this task that already failed, with their errors. A failure for an account reason such as credits, billing, subscription or authentication keeps failing until the user fixes it, so do not repeat that choice; a rate limit or overload clears after a while. Stay on `currentModel` unless another choice is clearly better, because switching costs a prompt-cache miss. A model the user names or asks for in `prompt` wins over everything else.",
-				criteria,
-			},
-			thinking: {
-				type: "choice" as const,
-				instructions: "How much reasoning effort should the chosen model spend on `prompt`?",
-				criteria: THINKING,
-			},
-		};
+		const timeout = AbortSignal.timeout(CLASSIFY_TIMEOUT_MS);
 		const result = await ctx.modelRegistry.classify(
 			classifier,
 			{
 				state: {
-					prompt: lastUserText(request.messages).slice(0, 16_000),
-					recentTurns: recentTurns(request.messages),
+					prompt: lastUserText(messages).slice(0, 16_000),
+					recentTurns: recentTurns(messages),
 					currentModel: current ?? null,
-					reason: request.reason,
+					reason,
 					contextTokens: ctx.getContextUsage()?.tokens ?? null,
-					failedThisTask: failures.map((f) => ({ model: f.ref, error: f.error, minutesAgo: Math.round((now - f.atMs) / 60_000) })),
-					usage: usage.map((u) => ({ provider: u.provider, requests30d: u.requests, inputTokens30d: u.input_tokens, outputTokens30d: u.output_tokens, costUsd30d: Math.round(u.cost * 100) / 100 })),
-					notes,
+					failedThisTask: failures.map((f) => ({ model: f.ref, error: f.error, minutesAgo: minutesAgo(f.atMs, now) })),
+					usage30d: usageSince(now - USAGE_WINDOW_MS).map((u) => ({
+						provider: u.provider,
+						requests: u.requests,
+						inputTokens: u.input_tokens,
+						outputTokens: u.output_tokens,
+						listPriceUsd: Math.round(u.cost * 100) / 100,
+					})),
+					notes: notesSince(now - USAGE_WINDOW_MS).map((n) => ({ minutesAgo: minutesAgo(n.atMs, now), about: n.about, text: n.text })),
 					userPreferences: config.preferences,
 				},
-				questions,
+				questions: {
+					model: {
+						type: "choice",
+						instructions:
+							"Pick the model for the next request. Every choice is available and fits the conversation. Weigh the task in `prompt` against each choice's price, context window and recent health, its provider's health and diagnostic, what each provider has cost (`usage30d`), the user's `notes` and `userPreferences`, and `failedThisTask`. A failure for an account reason such as credits, billing, subscription or authentication repeats for every model of that provider until the user fixes it, so do not pick that provider. A rate limit or overload clears after a while. Switching model re-sends the whole conversation without the prompt cache, so stay on `currentModel` when it is healthy and suits the task. A model the user names or asks for in `prompt` wins over everything else.",
+						criteria,
+					},
+					thinking: {
+						type: "choice",
+						instructions: "How much reasoning effort should the chosen model spend on `prompt`?",
+						criteria: THINKING,
+					},
+				},
 			},
-			{ signal: request.signal },
+			{ signal: signal ? AbortSignal.any([signal, timeout]) : timeout },
 		);
 		if (result.stopReason !== "stop") return undefined;
 		const model = result.answers.model;
@@ -347,17 +349,46 @@ export default function (pi: ExtensionAPI) {
 		return {
 			model: model.choice,
 			thinking: thinking?.type === "choice" && thinking.choice in THINKING ? (thinking.choice as Level) : "low",
+			by: "classifier",
 		};
 	}
 
-	function fitting(models: Model<any>[], tokens: number): Model<any>[] {
-		const fits = models.filter((m) => !m.contextWindow || m.contextWindow >= tokens * 1.1);
-		return fits.length > 0 ? fits : [...models].sort((a, b) => (b.contextWindow ?? 0) - (a.contextWindow ?? 0)).slice(0, 1);
+	/** The classifier's pick, or the fallback's when the classifier is missing, slow or failing. */
+	async function choose(
+		ctx: ExtensionContext,
+		messages: readonly AgentMessage[],
+		pool: Model<any>[],
+		failures: TaskFailure[],
+		current: string | undefined,
+		reason: string,
+		signal?: AbortSignal,
+	): Promise<Pick> {
+		const config = readConfig();
+		const decided = await classify(ctx, messages, pool, failures, current, reason, config, Date.now(), signal).catch(
+			() => undefined,
+		);
+		return decided ?? { model: fallback(pool, current, failures), thinking: "low", by: "fallback" };
+	}
+
+	/** How long to wait before retrying `picked`, whose provider failed transiently on this task. */
+	function waitFor(picked: string, failures: TaskFailure[], now: number): { ms: number; reported: boolean } {
+		// A rate limit or a lost connection belongs to the provider, so every model of it waits.
+		const own = failures.filter((f) => f.transient && providerOf(f.ref) === providerOf(picked));
+		const last = own.at(-1);
+		if (!last) return { ms: 0, reported: false };
+		const diagnostic = latestDiagnostics(now - HEALTH_WINDOW_MS).find((row) => row.provider === providerOf(picked));
+		const reset = diagnostic ? reportedResetMs(safeJson(diagnostic.diagnostics), now) : undefined;
+		const backoff = last.atMs + Math.min(MAX_BACKOFF_MS, BACKOFF_MS * 2 ** (own.length - 1));
+		return { ms: Math.max(0, (reset ?? backoff) - now), reported: reset !== undefined };
+	}
+
+	function trace(record: Record<string, unknown>) {
+		if (process.env.PI_ROUTER_TRACE) appendFileSync(process.env.PI_ROUTER_TRACE, `${JSON.stringify(record)}\n`);
 	}
 
 	function register(profile: Profile) {
 		pi.registerVirtualModel<RouterState>({
-			provider: "router",
+			provider: ROUTER_PROVIDER,
 			id: profile.id,
 			name: profile.name,
 			thinkingLevels: ["low", "medium", "high", "xhigh"],
@@ -365,78 +396,99 @@ export default function (pi: ExtensionAPI) {
 			maxTokens: 128_000,
 			async route(request: ModelRouteRequest<RouterState>, ctx: ExtensionContext) {
 				const now = Date.now();
-				const config = readConfig();
-				const offered = candidates(ctx, profile, config);
-				if (offered.length === 0) throw new Error(`router/${profile.id}: no models are available`);
-
-				const lastRef = request.state?.model ?? (request.failed ? ref(request.failed.model) : undefined);
+				const offered = candidates(ctx, profile, readConfig());
+				if (offered.length === 0) throw new RouterStop(`${STOP_MARK} router/${profile.id} has no models with credentials.`);
 				const direct = request.reason === "direct";
-				const failures = mergeFailures(
-					taskFailures(request.messages, request.failed?.message, request.failed ? ref(request.failed.model) : undefined),
-					sessionFailuresSince(ctx.sessionManager.getSessionId(), taskStartMs(request.messages)),
-				);
-				const hardFailures = failures.filter((f) => !f.rateLimit);
-				const waits = failures.filter((f) => f.rateLimit);
-				// A summary (compaction) is not the task: it never stops at the cap and never waits.
-				if (!direct && hardFailures.length >= MAX_TASK_FAILURES) {
-					throw new Error(`router: ${hardFailures.length} attempts on this task failed. Send a message to retry; see /router-status.`);
-				}
-				if (!direct && waits.length > MAX_RATE_LIMIT_WAITS) {
-					throw new Error(`router: rate limited ${waits.length} times on this task. Send a message to retry.`);
-				}
-
-				const tokens = ctx.getContextUsage()?.tokens ?? 0;
-				const pool = fitting(offered, tokens);
-				const decided = await classify(request, ctx, pool, failures, config, now).catch(() => undefined);
-				const picked = decided?.model ?? (lastRef && pool.some((m) => ref(m) === lastRef) ? lastRef : ref(pool[0]));
-				const thinking = atLeast(decided?.thinking ?? "low", request.thinkingLevel);
-
-				// A rate limit with nothing better to try waits for the reset instead of failing the task.
-				const lastWait = waits.at(-1);
-				if (!direct && lastWait && lastWait.ref === picked) {
-					const wait = Math.min(MAX_WAIT_MS, RATE_LIMIT_WAIT_MS * waits.length);
-					const remaining = lastWait.atMs + wait - now;
-					if (remaining > 0) await sleep(remaining, request.signal);
+				const failures = direct
+					? []
+					: taskFailures(
+							request.messages,
+							ctx.sessionManager.getSessionId(),
+							request.failed ? { ref: ref(request.failed.model), message: request.failed.message } : undefined,
+						);
+				const hard = failures.filter((f) => !f.transient);
+				if (hard.length >= MAX_TASK_FAILURES) {
+					throw new RouterStop(
+						`${STOP_MARK} ${hard.length} attempts on this task failed. Send a message to continue; /router-status shows recent health.`,
+						hard.at(-1)?.error,
+					);
 				}
 
-				const model = ctx.modelRegistry.find(picked.split("/")[0], picked.slice(picked.indexOf("/") + 1));
-				if (!model) throw new Error(`router: ${picked} is not in the catalog`);
-				if (process.env.PI_ROUTER_TRACE) {
-					appendFileSync(process.env.PI_ROUTER_TRACE, `${JSON.stringify({ reason: request.reason, by: decided ? "classifier" : "fallback", picked, thinking, failures: failures.map((f) => `${f.ref}:${f.rateLimit ? "transient" : "hard"}`), offered: pool.map(ref) })}\n`);
+				const current = request.state?.model ?? (request.previous ? ref(request.previous.model) : undefined);
+				const pool = fitting(offered, ctx.getContextUsage()?.tokens ?? 0);
+				// A stop, not a pick: when every offered provider already failed hard on this task there is
+				// nothing left for the classifier to try.
+				const hardProviders = new Set(hard.map((f) => providerOf(f.ref)));
+				if (!direct && hard.length > 0 && pool.every((m) => hardProviders.has(m.provider))) {
+					throw new RouterStop(
+						`${STOP_MARK} every provider failed on this task. Send a message to continue; /router-status shows recent health.`,
+						hard.at(-1)?.error,
+					);
 				}
-				const state: RouterState = { model: picked, thinking: thinking as Level };
-				return { model, thinkingLevel: thinking, state } satisfies ModelRoute<RouterState>;
+				const pick = await choose(ctx, request.messages, pool, failures, current, request.reason, request.signal);
+
+				if (!direct) {
+					const wait = waitFor(pick.model, failures, now);
+					const firstTransient = failures.find((f) => f.transient)?.atMs ?? now;
+					const cap = wait.reported ? MAX_RESET_WAIT_MS : MAX_BLIND_WAIT_MS;
+					if (wait.ms > 0 && now + wait.ms - firstTransient > cap) {
+						const minutes = Math.round((now - firstTransient) / 60_000);
+						const until = new Date(now + wait.ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+						throw new RouterStop(
+							wait.reported
+								? `${STOP_MARK} every model is busy until about ${until}. Send a message after that to continue.`
+								: `${STOP_MARK} every model is still busy after ${minutes} min and no provider said when it frees up. Send a message to continue.`,
+						);
+					}
+					if (wait.ms > 0) {
+						ctx.ui?.setStatus?.("router", `router: ${pick.model} is busy, waiting ${Math.ceil(wait.ms / 1000)} s`);
+						try {
+							await sleep(wait.ms, request.signal);
+						} finally {
+							ctx.ui?.setStatus?.("router", undefined);
+						}
+					}
+				}
+
+				const model = ctx.modelRegistry.find(providerOf(pick.model), pick.model.slice(pick.model.indexOf("/") + 1));
+				if (!model) throw new RouterStop(`${STOP_MARK} ${pick.model} is not in the model catalog.`);
+				const thinking = atLeast(pick.thinking, request.thinkingLevel);
+				trace({
+					reason: request.reason,
+					by: pick.by,
+					picked: pick.model,
+					thinking,
+					failures: failures.map((f) => `${f.ref}:${f.transient ? "transient" : "hard"}`),
+					offered: pool.map(ref),
+				});
+				return { model, thinkingLevel: thinking, state: { model: pick.model, thinking } } satisfies ModelRoute<RouterState>;
 			},
 		} as any);
 		profiles.set(profile.id, profile);
 	}
 
 	function registerProvider(provider: string, name: string) {
-		if (!profiles.has(provider)) register({ id: provider, name: `${name} only`, providers: provider });
+		if (!profiles.has(provider)) register({ id: provider, name: `${name} only`, provider });
 		for (const [alias, target] of Object.entries(readConfig().aliases)) {
-			if (target === provider && !profiles.has(alias)) register({ id: alias, name: `${name} only`, providers: provider });
+			if (target === provider && !profiles.has(alias)) register({ id: alias, name: `${name} only`, provider });
 		}
 	}
 
 	/**
-	 * Registers `router/<provider>` for each provider with credentials, and remembers the list.
-	 * pi resolves `--model` and a resumed session's model before session_start, so the next process
-	 * registers the remembered providers at load time; a new provider is selectable from then on.
+	 * Registers `router/<provider>` for each provider with credentials, and remembers the list. pi
+	 * resolves `--model` and a resumed session's model before session_start, so the next process
+	 * registers the remembered providers at load time.
 	 */
 	function syncProfiles(ctx: ExtensionContext) {
 		const config = readConfig();
 		const seen = new Map<string, string>();
 		for (const m of ctx.modelRegistry.getAvailable()) {
-			if (isChat(m) && !config.exclude.includes(m.provider)) {
-				seen.set(m.provider, ctx.modelRegistry.getProviderDisplayName(m.provider));
-			}
+			if (isChat(m) && !config.exclude.includes(m.provider)) seen.set(m.provider, ctx.modelRegistry.getProviderDisplayName(m.provider));
 		}
 		for (const [provider, name] of seen) registerProvider(provider, name);
 		setMeta("providers", JSON.stringify(Object.fromEntries(seen)));
 	}
 
-	// Registered at load time so `--model router/...` and resumed sessions resolve. Routing reads the
-	// registry per request, so these need no provider list of their own.
 	register({ id: "auto", name: "Auto (all providers)" });
 	try {
 		const known = JSON.parse(getMeta("providers") ?? "{}") as Record<string, string>;
@@ -445,10 +497,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	} catch {}
 
-	pi.on("session_start", async (_event, ctx) => {
-		syncProfiles(ctx);
-		syncBenchmarks().catch(() => {});
-	});
+	pi.on("session_start", async (_event, ctx) => syncProfiles(ctx));
 
 	// Every response the agent loop finishes is recorded, whichever model answered it.
 	pi.on("message_end", async (event, ctx) => {
@@ -458,14 +507,14 @@ export default function (pi: ExtensionAPI) {
 		if (!message.provider || !message.model || message.api === VIRTUAL_API) return;
 		const diagnostics: Record<string, unknown> = {};
 		for (const item of message.diagnostics ?? []) {
-			if (item.type === "claude-code.rate-limit" || item.type === "claude-code.turn-relay") diagnostics[item.type] = item.details;
+			const json = JSON.stringify(item.details ?? null);
+			// Large diagnostics (transcript replays and the like) are not health data.
+			if (json.length <= 4_000) diagnostics[item.type] = item.details;
 		}
 		const attempt: Attempt = {
 			key: `${ctx.sessionManager.getSessionId()}:${message.timestamp}:${message.provider}/${message.model}`,
 			atMs: message.timestamp ?? Date.now(),
 			session: ctx.sessionManager.getSessionId(),
-			profile: undefined,
-			reason: undefined,
 			provider: message.provider,
 			model: message.model,
 			thinking: message.thinkingLevel,
@@ -481,34 +530,25 @@ export default function (pi: ExtensionAPI) {
 		recordAttempts([attempt]);
 	});
 
-	// A failed task is not over: the same turn continues and the classifier reads why it failed.
+	/**
+	 * A failed turn on a router model is not over: the failed response is taken out of the model's
+	 * context and the turn continues, so the next request reads the failure from router.db, not
+	 * from a line in the conversation. Sessions pinned to one model are left to pi.
+	 */
 	pi.on("agent_before_settle", async (event, ctx) => {
 		if (event.outcome !== "error") return;
-		// Only a session on a router model has someone to pick another model. A session the user
-		// pinned to one model would just repeat the same failing call.
-		if (ctx.model?.provider !== "router" || !profiles.has(ctx.model.id)) return;
-		const last = [...ctx.sessionManager.getBranch()].reverse().find((e) => e.type === "message" && e.message.role === "assistant");
+		if (ctx.model?.provider !== ROUTER_PROVIDER || !profiles.has(ctx.model.id)) return;
+		const branch = ctx.sessionManager.getBranch();
+		const last = [...branch].reverse().find((e) => e.type === "message" && e.message.role === "assistant");
 		if (!last || last.type !== "message" || last.message.role !== "assistant") return;
 		const message = last.message as AssistantMessage;
-		if (!message.errorMessage) return;
-		const messages = ctx.sessionManager.getBranch().flatMap((e) => (e.type === "message" ? [e.message] : []));
-		const failures = mergeFailures(
-			taskFailures(messages),
-			sessionFailuresSince(ctx.sessionManager.getSessionId(), taskStartMs(messages)),
-		);
-		// The same caps route() applies, so a turn the router would refuse is not continued.
-		if (failures.filter((f) => !f.rateLimit).length >= MAX_TASK_FAILURES) return;
-		if (failures.filter((f) => f.rateLimit).length > MAX_RATE_LIMIT_WAITS) return;
+		if (!message.errorMessage || message.api === VIRTUAL_API || message.errorMessage.startsWith(STOP_MARK)) return;
+		if (isContextOverflow(message, 0)) return;
+		const messages = branch.flatMap((e) => (e.type === "message" ? [e.message] : []));
+		const failures = taskFailures(messages, ctx.sessionManager.getSessionId());
+		if (failures.filter((f) => !f.transient).length >= MAX_TASK_FAILURES) return;
 		return {
-			entries: [
-				...event.entries,
-				{
-					type: "custom_message",
-					customType: "router",
-					content: `${ROUTER_MARK} The attempt on ${message.provider}/${message.model} failed: ${message.errorMessage.slice(0, 400)}. Continue the task; the router picks the next model.`,
-					display: true,
-				},
-			],
+			entries: [...event.entries, { type: "context_edit", targetId: last.id, replacement: null }],
 			continue: true,
 		};
 	});
@@ -542,20 +582,16 @@ export default function (pi: ExtensionAPI) {
 			if (!provider) return ctx.ui.notify(`excluded: ${config.exclude.join(", ") || "none"}`, "info");
 			config.exclude = remove ? config.exclude.filter((p) => p !== provider) : [...new Set([...config.exclude, provider])];
 			writeConfig(config);
-			ctx.ui.notify(`${remove ? "Included" : "Excluded"} ${provider}. Reload to update the router models.`, "info");
+			ctx.ui.notify(`${remove ? "Included" : "Excluded"} ${provider}. /reload to update the router models.`, "info");
 		},
 	});
 
 	pi.registerCommand("router-status", {
-		description: "Show recent provider health, usage and notes the router sees",
+		description: "Show the provider health, usage and notes the router sees",
 		handler: async (_args, ctx) => {
 			const now = Date.now();
-			const health = healthFrom(attemptsSince(now - HEALTH_WINDOW_MS), now);
-			const lines = [...health].map(([key, h]) => {
-				const err = h.lastError ? ` · last error ${h.lastError.minutesAgo}m ago: ${h.lastError.text.slice(0, 120)}` : "";
-				return `${key}: ${h.requests} req, ${h.failures} failed${err}`;
-			});
-			const notes = notesSince(now - USAGE_WINDOW_MS).map((n) => `note ${Math.round((now - n.atMs) / 60_000)}m ago: ${n.about ?? ""} ${n.text}`);
+			const lines = health(now - HEALTH_WINDOW_MS, "model").map((row) => healthText(row.key, row, now) ?? row.key);
+			const notes = notesSince(now - USAGE_WINDOW_MS).map((n) => `note ${minutesAgo(n.atMs, now)} min ago: ${n.about ?? ""} ${n.text}`);
 			ctx.ui.notify([...lines, ...notes].join("\n") || "No router data yet.", "info");
 		},
 	});
@@ -565,10 +601,15 @@ export default function (pi: ExtensionAPI) {
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 	return new Promise((resolve, reject) => {
+		if (signal?.aborted) return reject(new Error("aborted"));
 		const timer = setTimeout(resolve, ms);
-		signal?.addEventListener("abort", () => {
-			clearTimeout(timer);
-			reject(new Error("aborted"));
-		});
+		signal?.addEventListener(
+			"abort",
+			() => {
+				clearTimeout(timer);
+				reject(new Error("aborted"));
+			},
+			{ once: true },
+		);
 	});
 }
