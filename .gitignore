@@ -10,3 +10,6 @@ git/
 npm/
 tmp/
 state/
+
+# personal router settings: exclusions and preferences
+router.json

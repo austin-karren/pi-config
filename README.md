@@ -15,7 +15,7 @@ files.
 | --- | --- | --- |
 | `settings.json` | yes | default model (`router/auto`), thinking level, installed packages, theme |
 | `mcp.json` | yes, servers only | the MCP servers pi connects to (per-install OAuth fields stripped) |
-| `extensions/router.ts` | yes | the model router (below) |
+| `extensions/router/` | yes | the model router (below) |
 | `extensions/omarchy-system-theme.ts` | yes | follows the desktop's light/dark mode |
 | `themes/omarchy-system.json` | yes | a pi theme matching the desktop palette |
 | `extensions/fleet.ts` | no: a symlink into fleet-stack | `/fleet-status`, `/fleet-pack` |
@@ -23,7 +23,8 @@ files.
 | `extensions/worktrunk.ts` | no: worktrunk installs it | marks branches an agent is working in `wt list` |
 | `skills/` | no: links to the OS's skills | `omarchy`, `diagnose-crash`, `omarchy-app` from `/usr/share/omarchy` |
 | `git/`, `npm/` | no | packages pi installed (`pi list`) |
-| `auth.json`, `mcp-auth.json`, `models-store.json`, `trust.json`, `router-facts.json`, `sessions/` | no, ever | credentials, caches, per-machine state, transcripts |
+| `router.json` | no, ever | the router's exclusion list and preferences (below) |
+| `auth.json`, `mcp-auth.json`, `models-store.json`, `trust.json`, `router.db`, `sessions/` | no, ever | credentials, caches, per-machine state, transcripts |
 
 Skills do not live here. pi reads them from `~/.agents/skills`, which fleet-stack's `install.sh`
 fills from fleet-stack, a private core pack and per-repo packs.
@@ -41,27 +42,58 @@ Installed with `pi install` and recorded in `settings.json`:
 
 ## The router
 
-`extensions/router.ts` registers three virtual models under a `router` provider:
+`extensions/router/` registers virtual models under a `router` provider:
 
-- `router/auto`: Claude (through pi-claude-code) and xAI's Grok, picked per turn.
-- `router/claude`: Claude only, for work that must not leave Anthropic.
-- `router/xai`: Grok only.
+- `router/auto`: every chat model pi has credentials for.
+- `router/<provider>`: the same routing, limited to one provider's models. One appears for each
+  provider with credentials, so logging in to a new provider adds it with no edit here.
 
-On every message the user writes, a small classifier model sees the prompt, the recent turns,
-the current model, the phase of the task, the context size, what each subscription has left and
-a short `PREFERENCES` list, and picks the lead model, the implementer model and the thinking
-level. After the lead's first edit the session moves to the implementer until the next user
-message, because every switch costs a prompt-cache miss. A provider that answers 402 is left out
-for fifteen minutes. Usage comes from `plan-usage.sh` (Claude) and the catalog price of this
-month's xAI replies in `~/.pi/agent/sessions` (Grok).
+No model, provider, plan or price is written in the code. On every request, including tool
+follow-ups, a classifier model reads the task, the recent turns and the context size. For each
+candidate it also reads the list price, context window and recent health, the provider's health
+and newest diagnostic, what each provider has cost, the user's notes and preferences, and the
+attempts that already failed on this task. It picks the model and the thinking level. Without a
+classifier, or when it is slow or fails, the router keeps the current model unless it failed on
+this task, and otherwise moves to one that has not.
 
-It grew out of pi's own `examples/extensions/jev-router.ts`. The classifier is `typesafe/jev-latest`;
-without those credentials the router keeps the session's model and implements on Sonnet. Model
-ids, the budget lines and the preferences are constants at the top of the file.
+When a request fails, the router takes the failed reply out of the model's context and the turn
+continues, so the next pick sees the failure. Three failures that will not clear by themselves
+(out of credits, authentication, a missing model) end the turn with one message. When every
+candidate is rate limited, the router waits. If a provider reported its reset time, it waits for
+that, up to six hours. Otherwise it backs off for up to thirty minutes. The wait shows only in
+the footer, so in `-p` or JSON mode a waiting pane prints nothing and looks busy. A session pinned
+to one physical model is left to pi.
+
+A compaction summary is a `direct` request. The classifier picks its model from the same health
+data, and pi retries that pick on failure. When another extension supplies the summary text, as
+fleet lanes do, no model is called.
+
+Every reply is recorded in `~/.pi/agent/router.db`, a SQLite file shared by every pi process on
+the machine: outcome, error text, tokens, cost and small provider diagnostics such as
+`claude-code.rate-limit`. That is the health the classifier reads.
+
+`~/.pi/agent/router.json` is the user's own file, never tracked:
+
+```json
+{
+	"exclude": ["provider-id"],
+	"preferences": ["plain sentences the classifier weighs"],
+	"aliases": { "old-name": "provider-id" }
+}
+```
+
+Commands:
+
+- `/router-status`: the health the router sees.
+- `/router-note <about> <text>`: a fact for the classifier, such as credits added.
+- `/router-notes-clear`: forget every note.
+- `/router-exclude [--remove] <provider>`: edit the exclusion list.
+
+The classifier is `typesafe/jev-latest`. Without those credentials the router still runs on its
+fallback. It grew out of pi's own `examples/extensions/jev-router.ts`.
 
 What it is not: part of fleet-stack. A fleet takes its lane model from the core pack's README
-(`fleet` § 1); on this machine that is `router/auto` for most repos and a fixed Opus id for work
-on fleet-stack itself, because the router under-picked for skills and infrastructure work.
+(`fleet` § 1). On this machine that is `router/auto` for most repos.
 
 ## MCP servers
 
@@ -79,7 +111,7 @@ theme to match; `themes/omarchy-system.json` is the palette. Both are specific t
 
 ```
 git clone https://github.com/austin-karren/pi-config ~/pi-config
-ln -s ~/pi-config/extensions/router.ts ~/.pi/agent/extensions/router.ts
+ln -s ~/pi-config/extensions/router ~/.pi/agent/extensions/router
 ln -s ~/pi-config/extensions/omarchy-system-theme.ts ~/.pi/agent/extensions/omarchy-system-theme.ts
 ln -s ~/pi-config/themes/omarchy-system.json ~/.pi/agent/themes/omarchy-system.json
 ```
